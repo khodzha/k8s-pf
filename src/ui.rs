@@ -1,127 +1,118 @@
-use cpp_core::{Ptr, StaticUpcast};
-use qt_core::{
-    q_init_resource, qs, AlignmentFlag, CheckState, ItemDataRole, QBox, QObject, QPtr,
-    QSortFilterProxyModel, QStringList,
+use gpui::{
+    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, FontWeight, TitlebarOptions,
+    Window, WindowBounds, WindowOptions,
 };
-use qt_gui::{QStandardItem, QStandardItemModel};
-use qt_ui_tools::ui_form;
-use qt_widgets::{q_header_view::ResizeMode, QApplication, QTableView, QWidget};
-use std::rc::Rc;
 
-#[ui_form("../ui/form.ui")]
-#[derive(Debug)]
-struct Form {
-    widget: QBox<QWidget>,
-    table: QPtr<QTableView>,
+struct Row {
+    checked: bool,
+    name: &'static str,
+    port: u16,
 }
 
-#[derive(Debug)]
-struct TodoWidget {
-    form: Form,
-    source_model: QBox<QStandardItemModel>,
-    proxy_model: QBox<QSortFilterProxyModel>,
+struct ForwardsView {
+    rows: Vec<Row>,
 }
 
-impl StaticUpcast<QObject> for TodoWidget {
-    unsafe fn static_upcast(ptr: Ptr<Self>) -> Ptr<QObject> {
-        ptr.form.widget.as_ptr().static_upcast()
+impl Render for ForwardsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = rgb(0xd0d0d0);
+        let row = || {
+            div()
+                .flex()
+                .items_center()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .text_color(rgb(0x202020))
+            .child(
+                row()
+                    .font_weight(FontWeight::BOLD)
+                    .child(div().w_8())
+                    .child(div().flex_1().child("Name"))
+                    .child(div().w_24().child("Port")),
+            )
+            .children(self.rows.iter().enumerate().map(|(idx, r)| {
+                row()
+                    .child(
+                        div().w_8().child(
+                            div()
+                                .id(idx)
+                                .size_4()
+                                .border_1()
+                                .border_color(rgb(0x606060))
+                                .when(r.checked, |el| el.bg(rgb(0x3584e4)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rows[idx].checked ^= true;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(div().flex_1().child(r.name))
+                    .child(div().w_24().child(r.port.to_string()))
+            }))
     }
 }
 
-impl TodoWidget {
-    fn new() -> Rc<Self> {
-        unsafe {
-            let source_model = QStandardItemModel::new_0a();
-            source_model.set_column_count(3);
-            let labels = QStringList::new();
-
-            labels.push_back(&qs(""));
-            labels.push_back(&qs("Name"));
-            labels.push_back(&qs("Port"));
-
-            source_model.set_horizontal_header_labels(&labels);
-
-            let form = Form::load();
-
-            form.table
-                .horizontal_header()
-                .set_section_resize_mode_1a(ResizeMode::Stretch);
-            form.table
-                .horizontal_header()
-                .set_section_resize_mode_2a(0, ResizeMode::ResizeToContents);
-
-            let this = Rc::new(TodoWidget {
-                form,
-                source_model,
-                proxy_model: QSortFilterProxyModel::new_0a(),
-            });
-            this.init();
-            this
-        }
-    }
-
-    unsafe fn init(self: &Rc<Self>) {
-        for (idx, text) in ["Learn Qt", "Learn Rust", "Conquer the world"]
-            .into_iter()
-            .enumerate()
-        {
-            let checkable = QStandardItem::new().into_ptr();
-            checkable.set_checkable(true);
-            checkable.set_text(&qs("q"));
-            checkable.set_check_state(CheckState::Unchecked);
-            checkable.set_text_alignment(AlignmentFlag::AlignCenter.into());
-            self.source_model.append_row_q_standard_item(checkable);
-            self.source_model.set_item_3a(idx as i32, 0, checkable);
-
-            let item = QStandardItem::new().into_ptr();
-            item.set_text(&qs(text));
-            self.source_model.set_item_3a(idx as i32, 1, item);
-
-            //            self.source_model.append_row_q_standard_item(item);
-
-            let port = QStandardItem::new().into_ptr();
-            port.set_text(&qs("5432"));
-            port.set_text_alignment(AlignmentFlag::AlignCenter.into());
-            self.source_model.set_item_3a(idx as i32, 2, port);
-
-            let port = QStandardItem::new().into_ptr();
-            port.set_text_alignment(AlignmentFlag::AlignCenter.into());
-            self.source_model.set_item_3a(idx as i32, 3, port);
-        }
-
-        self.proxy_model.set_source_model(&self.source_model);
-        self.proxy_model
-            .set_filter_role(ItemDataRole::CheckStateRole.into());
-
-        self.form.table.set_model(&self.proxy_model);
-    }
-
-    fn show(self: &Rc<Self>) {
-        unsafe {
-            self.form.widget.show();
-        }
-    }
-}
-
-pub fn qrun() -> ! {
+pub fn run() {
     let (jh, shutdown) = crate::k8s::start();
+    let mut jh = Some(jh);
 
-    QApplication::init(|_| {
-        q_init_resource!("resources");
-        let todo_widget = TodoWidget::new();
-        todo_widget.show();
-        let result = unsafe { QApplication::exec() };
+    Application::new().run(move |cx: &mut App| {
+        // Runs on every platform, unlike code placed after `run`, which macOS never reaches.
+        cx.on_app_quit(move |_| {
+            if shutdown.send(true).is_err() {
+                tracing::warn!(
+                    "K8s loop was already dropped by the time we sent shutdown notification"
+                );
+            }
 
-        if shutdown.send(true).is_err() {
-            tracing::warn!(
-                "K8s loop was already dropped by the time we sent shutdown notification"
-            );
-        }
+            if let Some(Err(e)) = jh.take().map(|jh| jh.join()) {
+                tracing::error!(error = ?e, "K8s handler failed");
+            }
 
-        if let Err(e) = jh.join() {
-            tracing::error!(error = ?e, "K8s handler failed");
-        }
+            async {}
+        })
+        .detach();
 
-        result
-    })
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(782.), px(531.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("K8S PF".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|_| ForwardsView {
+                    rows: ["Learn Qt", "Learn Rust", "Conquer the world"]
+                        .into_iter()
+                        .map(|name| Row {
+                            checked: false,
+                            name,
+                            port: 5432,
+                        })
+                        .collect(),
+                })
+            },
+        )
+        .expect("Failed to open window");
+        cx.activate(true);
+    });
 }

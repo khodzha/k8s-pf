@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use config::Config;
 use forwarding::E;
 use k8s_openapi::api::core::v1::Pod;
-use kube::config::KubeConfigOptions;
+use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::Api;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -28,11 +28,11 @@ pub fn start() -> (
 }
 
 async fn do_start(mut shutdown_rx: watch::Receiver<bool>) -> anyhow::Result<()> {
-    let configs = setup_configs()?;
+    let (kubeconfig, configs) = setup_configs()?;
 
     let mut handles = vec![];
     for config in configs {
-        let client = build_client(&config).await?;
+        let client = build_client(&config, kubeconfig.clone()).await?;
         for addr in [
             SocketAddr::from(("::1".parse::<IpAddr>().unwrap(), config.0.local_port)),
             SocketAddr::from(("127.0.0.1".parse::<IpAddr>().unwrap(), config.0.local_port)),
@@ -142,18 +142,31 @@ async fn do_start(mut shutdown_rx: watch::Receiver<bool>) -> anyhow::Result<()> 
     }
 }
 
-fn setup_configs() -> anyhow::Result<Vec<Config>> {
-    let konfig = kube::config::Kubeconfig::read().map_err(|e| {
+fn setup_configs() -> anyhow::Result<(Kubeconfig, Vec<Config>)> {
+    let file = config::load().map_err(|e| {
+        error!("Error loading config = {:?}", e);
+        e
+    })?;
+
+    let konfig = match &file.kubeconfig {
+        Some(path) => Kubeconfig::read_from(path),
+        None => Kubeconfig::read(),
+    }
+    .map_err(|e| {
         error!("Error reading kubeconfig = {:?}", e);
         e
     })?;
 
     let contexts = konfig
         .contexts
-        .into_iter()
-        .map(|ctx| ctx.name)
+        .iter()
+        .map(|ctx| ctx.name.as_str())
         .collect::<HashSet<_>>();
-    let configs = config::load();
+    let configs = file
+        .forwards
+        .into_iter()
+        .map(Config::from)
+        .collect::<Vec<_>>();
 
     let invalid_config = configs
         .iter()
@@ -167,7 +180,7 @@ fn setup_configs() -> anyhow::Result<Vec<Config>> {
 
     log_configs(&configs);
 
-    Ok(configs)
+    Ok((konfig, configs))
 }
 
 fn log_configs(configs: &[Config]) {
@@ -183,16 +196,18 @@ fn log_configs(configs: &[Config]) {
     }
 }
 
-async fn build_client(config: &Config) -> anyhow::Result<kube::Client> {
+async fn build_client(config: &Config, kubeconfig: Kubeconfig) -> anyhow::Result<kube::Client> {
     let opts = KubeConfigOptions {
         context: Some(config.0.context.clone()),
         cluster: None,
         user: None,
     };
-    let config = kube::Config::from_kubeconfig(&opts).await.map_err(|e| {
-        error!("Error& loading config = {:?}", e);
-        e
-    })?;
+    let config = kube::Config::from_custom_kubeconfig(kubeconfig, &opts)
+        .await
+        .map_err(|e| {
+            error!("Error& loading config = {:?}", e);
+            e
+        })?;
     let client = kube::Client::try_from(config).map_err(|e| {
         error!("Error creating kube client = {:?}", e);
         e

@@ -12,7 +12,7 @@ fn main() {
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("setting tracing default failed");
 
-    ui::qrun();
+    ui::run();
 }
 
 mod k8s;
