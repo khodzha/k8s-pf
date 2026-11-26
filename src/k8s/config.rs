@@ -9,14 +9,76 @@ use yaml_edit::{Document, Sequence};
 #[derive(Clone)]
 pub struct Config(pub Arc<InnerConfig>);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Pod,
+    Service,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawForward", into = "RawForward")]
 pub struct InnerConfig {
     pub context: String,
-    pub pod: String,
+    pub kind: Kind,
+    /// Of the pod or the service, depending on `kind`.
+    pub name: String,
     pub namespace: String,
-    pub pod_port: u16,
+    /// The pod's port, or the port the service exposes.
+    pub remote_port: u16,
     pub local_port: u16,
+}
+
+/// A forward as it is written in the file, where the target is either `pod` or `service`.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawForward {
+    context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service: Option<String>,
+    namespace: String,
+    // Files written before services were supported call it `pod_port`.
+    #[serde(alias = "pod_port")]
+    remote_port: u16,
+    local_port: u16,
+}
+
+impl TryFrom<RawForward> for InnerConfig {
+    type Error = String;
+
+    fn try_from(raw: RawForward) -> Result<Self, String> {
+        let (kind, name) = match (raw.pod, raw.service) {
+            (Some(pod), None) => (Kind::Pod, pod),
+            (None, Some(service)) => (Kind::Service, service),
+            _ => return Err("a forward needs either `pod` or `service`, not both".to_owned()),
+        };
+        Ok(Self {
+            context: raw.context,
+            kind,
+            name,
+            namespace: raw.namespace,
+            remote_port: raw.remote_port,
+            local_port: raw.local_port,
+        })
+    }
+}
+
+impl From<InnerConfig> for RawForward {
+    fn from(config: InnerConfig) -> Self {
+        let (pod, service) = match config.kind {
+            Kind::Pod => (Some(config.name), None),
+            Kind::Service => (None, Some(config.name)),
+        };
+        Self {
+            context: config.context,
+            pod,
+            service,
+            namespace: config.namespace,
+            remote_port: config.remote_port,
+            local_port: config.local_port,
+        }
+    }
 }
 
 impl From<InnerConfig> for Config {
@@ -27,7 +89,7 @@ impl From<InnerConfig> for Config {
 
 impl Config {
     pub fn podspec(&self) -> String {
-        format!("{}/{}", self.0.namespace, self.0.pod)
+        format!("{}/{}", self.0.namespace, self.0.name)
     }
 }
 
@@ -144,6 +206,33 @@ forwards:
             "default/postgres-0"
         );
         assert_eq!(file.forwards[0].local_port, 15432);
+        // `pod_port` is the old name of `remote_port`.
+        assert_eq!(file.forwards[0].remote_port, 5432);
+        assert_eq!(file.forwards[0].kind, Kind::Pod);
+
+        let service = "
+forwards:
+  - context: staging
+    namespace: default
+    service: postgres
+    remote_port: 5432
+    local_port: 15432
+";
+        let file: File = serde_yaml::from_str(service).unwrap();
+        assert_eq!(file.forwards[0].kind, Kind::Service);
+        assert_eq!(file.forwards[0].name, "postgres");
+        assert!(serde_yaml::to_string(&file)
+            .unwrap()
+            .contains("service: postgres"));
+
+        // A forward points at exactly one thing.
+        let both = service.replace(
+            "service: postgres",
+            "service: postgres\n    pod: postgres-0",
+        );
+        assert!(serde_yaml::from_str::<File>(&both).is_err());
+        let neither = service.replace("    service: postgres\n", "");
+        assert!(serde_yaml::from_str::<File>(&neither).is_err());
 
         let file: File = serde_yaml::from_str("forwards: []").unwrap();
         assert_eq!(file.kubeconfig, None);
@@ -156,9 +245,10 @@ forwards:
         InnerConfig {
             // Needs quoting in YAML.
             context: "arn:aws:eks:eu-west-1:123:cluster/x".into(),
-            pod: pod.into(),
+            kind: Kind::Pod,
+            name: pod.into(),
             namespace: "default".into(),
-            pod_port: 80,
+            remote_port: 80,
             local_port,
         }
     }

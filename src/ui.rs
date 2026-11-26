@@ -7,7 +7,7 @@ use gpui::{
     TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
-use crate::k8s::config::{self, Config, InnerConfig};
+use crate::k8s::config::{self, Config, InnerConfig, Kind};
 use crate::k8s::{Forward, K8s};
 
 #[derive(Clone, Copy)]
@@ -81,17 +81,8 @@ struct Row {
 enum Field {
     Context,
     Namespace,
-    Pod,
-}
-
-impl Field {
-    fn plural(self) -> &'static str {
-        match self {
-            Field::Context => "contexts",
-            Field::Namespace => "namespaces",
-            Field::Pod => "pods",
-        }
-    }
+    /// The pod or the service.
+    Target,
 }
 
 enum Status {
@@ -104,12 +95,14 @@ enum Status {
 struct AddForm {
     contexts: Vec<String>,
     namespaces: Vec<String>,
-    pods: Vec<String>,
-    /// The first TCP port each pod declares, if any.
-    pod_ports: HashMap<String, u16>,
+    /// Whether `targets` and `target` are pods or services.
+    kind: Kind,
+    targets: Vec<String>,
+    /// The first TCP port each pod or service declares, if any.
+    target_ports: HashMap<String, u16>,
     context: Option<String>,
     namespace: Option<String>,
-    pod: Option<String>,
+    target: Option<String>,
     /// The dropdown whose options are showing.
     open: Option<Field>,
     /// What was typed into the open dropdown. Its options are filtered by it.
@@ -119,19 +112,28 @@ struct AddForm {
     /// One per dropdown, indexed by `Field`.
     dropdown_focus: [FocusHandle; 3],
     options_scroll: ScrollHandle,
-    pod_port: String,
+    remote_port: String,
     local_port: String,
-    pod_port_focus: FocusHandle,
+    remote_port_focus: FocusHandle,
     local_port_focus: FocusHandle,
     status: Status,
 }
 
 impl AddForm {
+    fn plural(&self, field: Field) -> &'static str {
+        match (field, self.kind) {
+            (Field::Context, _) => "contexts",
+            (Field::Namespace, _) => "namespaces",
+            (Field::Target, Kind::Pod) => "pods",
+            (Field::Target, Kind::Service) => "services",
+        }
+    }
+
     fn options(&self, field: Field) -> &[String] {
         match field {
             Field::Context => &self.contexts,
             Field::Namespace => &self.namespaces,
-            Field::Pod => &self.pods,
+            Field::Target => &self.targets,
         }
     }
 
@@ -256,19 +258,20 @@ impl ForwardsView {
         self.form = Some(AddForm {
             contexts,
             namespaces: vec![],
-            pods: vec![],
-            pod_ports: HashMap::new(),
+            kind: Kind::Pod,
+            targets: vec![],
+            target_ports: HashMap::new(),
             context: None,
             namespace: None,
-            pod: None,
+            target: None,
             open: None,
             query: String::new(),
             highlight: 0,
             dropdown_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             options_scroll: ScrollHandle::new(),
-            pod_port: String::new(),
+            remote_port: String::new(),
             local_port: String::new(),
-            pod_port_focus: cx.focus_handle(),
+            remote_port_focus: cx.focus_handle(),
             local_port_focus: cx.focus_handle(),
             status: Status::None,
         });
@@ -284,39 +287,61 @@ impl ForwardsView {
         };
         form.open = None;
         form.status = Status::None;
-        form.pod = None;
+        form.target = None;
 
         match field {
             Field::Context => {
                 form.namespace = None;
                 form.namespaces.clear();
-                form.pods.clear();
+                form.targets.clear();
                 form.context = Some(value.clone());
                 let task = k8s.namespaces(value);
                 self.load(Field::Namespace, task, Self::set_namespaces, cx);
             }
             Field::Namespace => {
-                let Some(context) = form.context.clone() else {
-                    return cx.notify();
-                };
-                form.pods.clear();
-                form.namespace = Some(value.clone());
-                let task = k8s.pods(context, value);
-                self.load(Field::Pod, task, Self::set_pods, cx);
+                form.namespace = Some(value);
+                self.load_targets(cx);
             }
-            Field::Pod => {
-                if let Some(port) = form.pod_ports.get(&value) {
-                    form.pod_port = port.to_string();
+            Field::Target => {
+                if let Some(port) = form.target_ports.get(&value) {
+                    form.remote_port = port.to_string();
                     // Suggest the same local port, unless one was typed or it is taken.
                     let taken = self.rows.iter().any(|row| row.config.0.local_port == *port);
                     if form.local_port.is_empty() && !taken {
                         form.local_port = port.to_string();
                     }
                 }
-                form.pod = Some(value);
+                form.target = Some(value);
             }
         }
         cx.notify();
+    }
+
+    /// Switches the form between forwarding to a pod and to a service.
+    fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| form.kind != kind) else {
+            return;
+        };
+        form.kind = kind;
+        form.open = None;
+        form.target = None;
+        self.load_targets(cx);
+        cx.notify();
+    }
+
+    /// Lists the selected namespace's pods or services, whichever the form is set to.
+    fn load_targets(&mut self, cx: &mut Context<Self>) {
+        let (Some(form), Some(k8s)) = (&mut self.form, &self.k8s) else {
+            return;
+        };
+        form.targets.clear();
+        form.target_ports.clear();
+        let (Some(context), Some(namespace)) = (form.context.clone(), form.namespace.clone())
+        else {
+            return;
+        };
+        let task = k8s.targets(context, namespace, form.kind);
+        self.load(Field::Target, task, Self::set_targets, cx);
     }
 
     /// Typing into a dropdown filters its options; the arrows and Enter pick one.
@@ -393,17 +418,15 @@ impl ForwardsView {
     ) {
         let Some(form) = &mut self.form else { return };
         form.status = Status::Loading(what);
-        let selection = (form.context.clone(), form.namespace.clone());
+        let selection = (form.context.clone(), form.namespace.clone(), form.kind);
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 // Drop the answer if the form was closed or the selection changed meanwhile.
-                let Some(form) = this
-                    .form
-                    .as_mut()
-                    .filter(|form| (form.context.clone(), form.namespace.clone()) == selection)
-                else {
+                let Some(form) = this.form.as_mut().filter(|form| {
+                    (form.context.clone(), form.namespace.clone(), form.kind) == selection
+                }) else {
                     return;
                 };
                 match result {
@@ -412,7 +435,7 @@ impl ForwardsView {
                         store(this, loaded, cx);
                     }
                     Err(e) => {
-                        let what = what.plural();
+                        let what = form.plural(what);
                         tracing::error!("Failed to list {what}: {e:#}");
                         form.status =
                             Status::Error(describe(&e.context(format!("Failed to list {what}"))));
@@ -443,16 +466,16 @@ impl ForwardsView {
         }
     }
 
-    fn set_pods(&mut self, mut pods: Vec<(String, Option<u16>)>, cx: &mut Context<Self>) {
+    fn set_targets(&mut self, mut targets: Vec<(String, Option<u16>)>, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
-        pods.sort();
-        form.pod_ports = pods
+        targets.sort();
+        form.target_ports = targets
             .iter()
             .filter_map(|(name, port)| Some((name.clone(), (*port)?)))
             .collect();
-        form.pods = pods.into_iter().map(|(name, _)| name).collect();
-        if let Some(pod) = only(&form.pods) {
-            self.select(Field::Pod, pod, cx);
+        form.targets = targets.into_iter().map(|(name, _)| name).collect();
+        if let Some(target) = only(&form.targets) {
+            self.select(Field::Target, target, cx);
         }
     }
 
@@ -474,15 +497,16 @@ impl ForwardsView {
 
     /// Validates the form and appends the new forward to the config file.
     fn save_new_forward(&self, form: &AddForm) -> anyhow::Result<InnerConfig> {
-        let (Some(context), Some(namespace), Some(pod)) = (
+        let (Some(context), Some(namespace), Some(target)) = (
             form.context.clone(),
             form.namespace.clone(),
-            form.pod.clone(),
+            form.target.clone(),
         ) else {
-            anyhow::bail!("Select a context, a namespace and a pod");
+            anyhow::bail!("Select a context, a namespace and a pod or service");
         };
         let port = |text: &str| text.parse::<u16>().ok().filter(|port| *port != 0);
-        let (Some(pod_port), Some(local_port)) = (port(&form.pod_port), port(&form.local_port))
+        let (Some(remote_port), Some(local_port)) =
+            (port(&form.remote_port), port(&form.local_port))
         else {
             anyhow::bail!("Both ports must be between 1 and 65535");
         };
@@ -493,9 +517,10 @@ impl ForwardsView {
 
         let config = InnerConfig {
             context,
-            pod,
+            kind: form.kind,
+            name: target,
             namespace,
-            pod_port,
+            remote_port,
             local_port,
         };
         config::add_forward(&config)?;
@@ -513,13 +538,23 @@ impl ForwardsView {
             Status::None => div(),
             Status::Loading(what) => div()
                 .text_color(theme.muted)
-                .child(format!("Loading {}…", what.plural())),
+                .child(format!("Loading {}…", form.plural(*what))),
             Status::Error(e) => div().text_color(theme.danger).child(e.clone()),
+        };
+        // The current choice is filled in.
+        let kind_button = |kind: Kind, label: &'static str| {
+            let variant = if form.kind == kind {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            };
+            button(label, label, variant, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_kind(kind, cx)))
         };
         let ready = form.context.is_some()
             && form.namespace.is_some()
-            && form.pod.is_some()
-            && !form.pod_port.is_empty()
+            && form.target.is_some()
+            && !form.remote_port.is_empty()
             && !form.local_port.is_empty();
 
         div()
@@ -557,20 +592,35 @@ impl ForwardsView {
                 div()
                     .flex()
                     .gap_3()
+                    .child(
+                        labeled(
+                            "Forward to",
+                            theme,
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(kind_button(Kind::Pod, "Pod"))
+                                .child(kind_button(Kind::Service, "Service")),
+                        )
+                        .flex_none(),
+                    )
                     .child(dropdown(
-                        Field::Pod,
-                        "Pod",
-                        &form.pod,
+                        Field::Target,
+                        match form.kind {
+                            Kind::Pod => "Pod",
+                            Kind::Service => "Service",
+                        },
+                        &form.target,
                         form,
                         theme,
                         window,
                         cx,
                     ))
                     .child(port_field(
-                        "Pod port",
-                        &form.pod_port,
-                        &form.pod_port_focus,
-                        |form| &mut form.pod_port,
+                        "Remote port",
+                        &form.remote_port,
+                        &form.remote_port_focus,
+                        |form| &mut form.remote_port,
                         theme,
                         window,
                         cx,
@@ -591,14 +641,16 @@ impl ForwardsView {
                     .items_center()
                     .gap_2()
                     .child(status.flex_1().min_w_0().text_xs())
-                    .child(button("cancel", "Cancel", Kind::Secondary, theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.form = None;
-                            cx.notify();
-                        }),
-                    ))
                     .child(
-                        button("submit", "Add forward", Kind::Primary, theme)
+                        button("cancel", "Cancel", Variant::Secondary, theme).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.form = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        button("submit", "Add forward", Variant::Primary, theme)
                             .when(!ready, |el| el.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     ),
@@ -633,9 +685,30 @@ impl ForwardsView {
                     .flex_col()
                     .child(
                         div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(row.config.podspec()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted)
+                                    .child(match config.kind {
+                                        Kind::Pod => "pod",
+                                        Kind::Service => "service",
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(row.config.podspec()),
+                            ),
                     )
                     .child(
                         div()
@@ -648,10 +721,10 @@ impl ForwardsView {
             )
             .child(div().flex_none().child(format!(
                 "localhost:{} → {}",
-                config.local_port, config.pod_port
+                config.local_port, config.remote_port
             )))
             .child(
-                button(("remove", id), "Remove", Kind::Danger, theme)
+                button(("remove", id), "Remove", Variant::Danger, theme)
                     .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
             )
     }
@@ -697,7 +770,7 @@ impl Render for ForwardsView {
                     )
                     .when(self.form.is_none() && self.k8s.is_some(), |el| {
                         el.child(
-                            button("add", "Add forward", Kind::Primary, theme)
+                            button("add", "Add forward", Variant::Primary, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.open_form(cx))),
                         )
                     }),
@@ -735,7 +808,7 @@ impl Render for ForwardsView {
                                 .flex()
                                 .justify_center()
                                 .text_color(theme.muted)
-                                .child("Add a forward to reach a pod's port on localhost."),
+                                .child("Add a forward to reach a pod or a service on localhost."),
                         )
                     })
                     .children(self.rows.iter().map(|row| self.render_row(row, theme, cx))),
@@ -766,7 +839,7 @@ fn describe(e: &anyhow::Error) -> SharedString {
     text.into()
 }
 
-enum Kind {
+enum Variant {
     Primary,
     Secondary,
     Danger,
@@ -775,18 +848,18 @@ enum Kind {
 fn button(
     id: impl Into<ElementId>,
     label: &'static str,
-    kind: Kind,
+    variant: Variant,
     theme: Theme,
 ) -> Stateful<Div> {
-    let (background, hover, border, text) = match kind {
-        Kind::Primary => (
+    let (background, hover, border, text) = match variant {
+        Variant::Primary => (
             theme.accent,
             theme.accent_hover,
             theme.accent,
             theme.on_accent,
         ),
-        Kind::Secondary => (theme.surface, theme.hover, theme.border, theme.text),
-        Kind::Danger => (theme.surface, theme.hover, theme.border, theme.danger),
+        Variant::Secondary => (theme.surface, theme.hover, theme.border, theme.text),
+        Variant::Danger => (theme.surface, theme.hover, theme.border, theme.danger),
     };
     div()
         .id(id)
@@ -845,7 +918,7 @@ fn dropdown(
         _ if open => "Type to filter",
         (_, Status::Loading(loading)) if *loading == field => "Loading…",
         (Field::Namespace, _) if form.context.is_none() => "Select a context first",
-        (Field::Pod, _) if form.namespace.is_none() => "Select a namespace first",
+        (Field::Target, _) if form.namespace.is_none() => "Select a namespace first",
         (Field::Context, _) if options.is_empty() => "No contexts in the kubeconfig",
         _ if options.is_empty() => "Type a name",
         _ => "Select or type…",
@@ -903,7 +976,7 @@ fn dropdown(
 
     let empty = match (options.is_empty(), query.is_empty(), field) {
         (true, true, _) => "Nothing to select".to_owned(),
-        (_, false, Field::Namespace | Field::Pod) => {
+        (_, false, Field::Namespace | Field::Target) => {
             format!("No match. Press Enter to use “{query}”.")
         }
         _ => "No match".to_owned(),
