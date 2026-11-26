@@ -3,8 +3,8 @@ use std::future::Future;
 
 use gpui::{
     deferred, div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId,
-    FocusHandle, FontWeight, KeyDownEvent, Rgba, SharedString, Stateful, TitlebarOptions, Window,
-    WindowAppearance, WindowBounds, WindowOptions,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, Rgba, ScrollHandle, SharedString, Stateful,
+    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
 use crate::k8s::config::{self, Config, InnerConfig};
@@ -112,11 +112,37 @@ struct AddForm {
     pod: Option<String>,
     /// The dropdown whose options are showing.
     open: Option<Field>,
+    /// What was typed into the open dropdown. Its options are filtered by it.
+    query: String,
+    /// Position, among the filtered options, of the one Enter would pick.
+    highlight: usize,
+    /// One per dropdown, indexed by `Field`.
+    dropdown_focus: [FocusHandle; 3],
+    options_scroll: ScrollHandle,
     pod_port: String,
     local_port: String,
     pod_port_focus: FocusHandle,
     local_port_focus: FocusHandle,
     status: Status,
+}
+
+impl AddForm {
+    fn options(&self, field: Field) -> &[String] {
+        match field {
+            Field::Context => &self.contexts,
+            Field::Namespace => &self.namespaces,
+            Field::Pod => &self.pods,
+        }
+    }
+
+    /// Shows the dropdown's options, starting from an empty query.
+    fn open(&mut self, field: Field) {
+        if self.open != Some(field) {
+            self.open = Some(field);
+            self.query.clear();
+            self.highlight = 0;
+        }
+    }
 }
 
 struct ForwardsView {
@@ -236,6 +262,10 @@ impl ForwardsView {
             namespace: None,
             pod: None,
             open: None,
+            query: String::new(),
+            highlight: 0,
+            dropdown_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            options_scroll: ScrollHandle::new(),
             pod_port: String::new(),
             local_port: String::new(),
             pod_port_focus: cx.focus_handle(),
@@ -267,7 +297,7 @@ impl ForwardsView {
             }
             Field::Namespace => {
                 let Some(context) = form.context.clone() else {
-                    return;
+                    return cx.notify();
                 };
                 form.pods.clear();
                 form.namespace = Some(value.clone());
@@ -284,6 +314,70 @@ impl ForwardsView {
                     }
                 }
                 form.pod = Some(value);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Typing into a dropdown filters its options; the arrows and Enter pick one.
+    // shortcut: text can only be added and deleted at the end, with no cursor, selection
+    // or IME; swap in a real text input (gpui's `EntityInputHandler`) if that is needed.
+    fn key_in_dropdown(&mut self, field: Field, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else { return };
+        let keystroke = &event.keystroke;
+        let is_open = form.open == Some(field);
+        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+
+        match keystroke.key.as_str() {
+            "escape" => form.open = None,
+            "enter" if !is_open => return self.submit(cx),
+            "enter" => {
+                let matches = matching(form.options(field), &form.query);
+                let choice = match matches.get(form.highlight) {
+                    Some(option) => Some((*option).clone()),
+                    // A name the cluster did not list, e.g. when listing is not permitted.
+                    // A context has to come from the kubeconfig, so it cannot be made up.
+                    None => (field != Field::Context && !form.query.is_empty())
+                        .then(|| form.query.clone()),
+                };
+                if let Some(value) = choice {
+                    return self.select(field, value, cx);
+                }
+            }
+            // The first press only opens the list.
+            "down" | "up" if !is_open => form.open(field),
+            "down" | "up" => {
+                let last = matching(form.options(field), &form.query)
+                    .len()
+                    .saturating_sub(1);
+                form.highlight = match keystroke.key.as_str() {
+                    "down" => (form.highlight + 1).min(last),
+                    _ => form.highlight.saturating_sub(1),
+                };
+                form.options_scroll.scroll_to_item(form.highlight);
+            }
+            "backspace" => {
+                form.open(field);
+                form.query.pop();
+                form.highlight = 0;
+            }
+            key => {
+                let typed = match key {
+                    "v" if keystroke.modifiers.secondary() => {
+                        cx.read_from_clipboard().and_then(|item| item.text())
+                    }
+                    _ if command => None,
+                    _ => keystroke.key_char.clone(),
+                };
+                // Names are a single line, so only the first line of a paste is taken.
+                let typed = typed.unwrap_or_default();
+                let typed = typed.trim_start().lines().next().unwrap_or_default();
+                if typed.is_empty() || typed.chars().any(char::is_control) {
+                    return;
+                }
+                form.open(field);
+                form.query.push_str(typed);
+                form.highlight = 0;
             }
         }
         cx.notify();
@@ -444,18 +538,18 @@ impl ForwardsView {
                         Field::Context,
                         "Context",
                         &form.context,
-                        &form.contexts,
                         form,
                         theme,
+                        window,
                         cx,
                     ))
                     .child(dropdown(
                         Field::Namespace,
                         "Namespace",
                         &form.namespace,
-                        &form.namespaces,
                         form,
                         theme,
+                        window,
                         cx,
                     )),
             )
@@ -467,9 +561,9 @@ impl ForwardsView {
                         Field::Pod,
                         "Pod",
                         &form.pod,
-                        &form.pods,
                         form,
                         theme,
+                        window,
                         cx,
                     ))
                     .child(port_field(
@@ -722,53 +816,104 @@ fn labeled(label: &'static str, theme: Theme, control: impl IntoElement) -> Div 
         .child(control)
 }
 
+/// The options containing `query`, ignoring case.
+fn matching<'a>(options: &'a [String], query: &str) -> Vec<&'a String> {
+    let query = query.to_lowercase();
+    let matches = |option: &&String| option.to_lowercase().contains(&query);
+    options.iter().filter(matches).collect()
+}
+
+/// A dropdown that is also a text field: typing filters the options.
 fn dropdown(
     field: Field,
     label: &'static str,
     selected: &Option<String>,
-    options: &[String],
     form: &AddForm,
     theme: Theme,
+    window: &Window,
     cx: &Context<ForwardsView>,
 ) -> Div {
     let open = form.open == Some(field);
-    let placeholder = match form.status {
-        Status::Loading(loading) if loading == field => "Loading…",
-        _ if options.is_empty() => "—",
-        _ => "Select…",
-    };
-    let value = match selected {
-        Some(selected) => div().child(selected.clone()),
-        None => div().text_color(theme.muted).child(placeholder),
-    };
+    let focus = &form.dropdown_focus[field as usize];
+    let options = form.options(field);
+    // The query belongs to whichever dropdown is open.
+    let query = if open { form.query.as_str() } else { "" };
+    let matches = matching(options, query);
+    let typing = open && focus.is_focused(window);
 
-    let button = div()
+    let hint = match (field, &form.status) {
+        _ if open => "Type to filter",
+        (_, Status::Loading(loading)) if *loading == field => "Loading…",
+        (Field::Namespace, _) if form.context.is_none() => "Select a context first",
+        (Field::Pod, _) if form.namespace.is_none() => "Select a namespace first",
+        (Field::Context, _) if options.is_empty() => "No contexts in the kubeconfig",
+        _ if options.is_empty() => "Type a name",
+        _ => "Select or type…",
+    };
+    let text = if !query.is_empty() {
+        div().child(query.to_owned())
+    } else {
+        match selected {
+            // While open, the current choice is only a reminder of what would be replaced.
+            Some(selected) if !open => div().child(selected.clone()),
+            Some(selected) => div().text_color(theme.muted).child(selected.clone()),
+            None => div().text_color(theme.muted).child(hint),
+        }
+    };
+    let caret = || div().flex_none().w(px(1.)).h_4().bg(theme.accent);
+
+    let input = div()
         .id(("dropdown", field as usize))
+        .track_focus(focus)
         .flex()
         .items_center()
-        .justify_between()
-        .gap_2()
+        .gap_1()
         .h_8()
         .px_2()
         .rounded_md()
         .border_1()
         .border_color(if open { theme.accent } else { theme.border })
         .bg(theme.background)
-        .cursor_pointer()
+        .cursor_text()
         .hover(move |style| style.border_color(theme.accent))
-        .child(value.flex_1().min_w_0().truncate())
+        .focus(move |style| style.border_color(theme.accent))
+        // With a query the caret follows the text; without one it leads the hint.
+        .when(typing && query.is_empty(), |el| el.child(caret()))
+        .child(text.min_w_0().truncate())
+        .when(typing && !query.is_empty(), |el| el.child(caret()))
+        .child(div().flex_1())
         .child(div().flex_none().text_color(theme.muted).child("▾"))
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(form) = &mut this.form {
-                form.open = (form.open != Some(field)).then_some(field);
+                form.open(field);
                 cx.notify();
             }
+        }))
+        // A click anywhere else closes the list. A click on an option also lands here, and
+        // is handled by the option itself.
+        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+            if let Some(form) = this.form.as_mut().filter(|form| form.open == Some(field)) {
+                form.open = None;
+                cx.notify();
+            }
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            this.key_in_dropdown(field, event, cx)
         }));
+
+    let empty = match (options.is_empty(), query.is_empty(), field) {
+        (true, true, _) => "Nothing to select".to_owned(),
+        (_, false, Field::Namespace | Field::Pod) => {
+            format!("No match. Press Enter to use “{query}”.")
+        }
+        _ => "No match".to_owned(),
+    };
 
     // Drawn after everything else, so the list floats over whatever is below the dropdown.
     let list = deferred(
         div()
             .id(("options", field as usize))
+            .track_scroll(&form.options_scroll)
             .absolute()
             .top_full()
             .left_0()
@@ -784,29 +929,26 @@ fn dropdown(
             .border_color(theme.border)
             .rounded_md()
             .shadow_lg()
-            .when(options.is_empty(), |el| {
-                el.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_color(theme.muted)
-                        .child("Nothing to select"),
-                )
+            .when(matches.is_empty(), |el| {
+                el.child(div().px_2().py_1().text_color(theme.muted).child(empty))
             })
-            .children(options.iter().enumerate().map(|(idx, option)| {
-                let value = option.clone();
+            .children(matches.iter().enumerate().map(|(idx, option)| {
+                let value = (*option).clone();
                 div()
                     .id(idx)
                     .px_2()
                     .py_1()
                     .truncate()
                     .cursor_pointer()
-                    .when(selected.as_ref() == Some(option), |el| {
+                    .when(selected.as_ref() == Some(*option), |el| {
                         el.text_color(theme.accent)
                     })
+                    .when(idx == form.highlight, |el| el.bg(theme.hover))
                     .hover(move |style| style.bg(theme.hover))
-                    .child(option.clone())
-                    .on_click(
+                    .child((*option).clone())
+                    // On press rather than on click: the press also closes the list.
+                    .on_mouse_down(
+                        MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.select(field, value.clone(), cx)),
                     )
             })),
@@ -817,7 +959,7 @@ fn dropdown(
         theme,
         div()
             .relative()
-            .child(button)
+            .child(input)
             .when(open, |el| el.child(list)),
     )
     .flex_1()
