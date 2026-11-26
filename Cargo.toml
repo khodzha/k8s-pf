@@ -8,7 +8,7 @@ edition = "2021"
 [dependencies]
 # gpui 0.2.2 pulls in xattr 0.2.3, which does not compile against libc >= 0.2.191.
 # Cargo.lock pins libc 0.2.186 (and tokio 1.47 / mio 1.0 to allow it), so avoid a blanket `cargo update`.
-gpui = "0.2"
+gpui = { version = "0.2", features = ["runtime_shaders"] }
 anyhow = "1"
 # dirs-next, serde and serde_yaml are already in the tree via kube
 dirs-next = "2"
