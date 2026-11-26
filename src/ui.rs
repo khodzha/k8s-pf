@@ -867,7 +867,6 @@ fn dropdown(
         .track_focus(focus)
         .flex()
         .items_center()
-        .gap_1()
         .h_8()
         .px_2()
         .rounded_md()
@@ -882,7 +881,8 @@ fn dropdown(
         .child(text.min_w_0().truncate())
         .when(typing && !query.is_empty(), |el| el.child(caret()))
         .child(div().flex_1())
-        .child(div().flex_none().text_color(theme.muted).child("▾"))
+        // The spacing sits on the arrow alone, so the caret stays flush with the text.
+        .child(div().flex_none().ml_1().text_color(theme.muted).child("▾"))
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(form) = &mut this.form {
                 form.open(field);
