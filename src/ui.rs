@@ -2,26 +2,77 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId, FocusHandle,
-    FontWeight, KeyDownEvent, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    deferred, div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Div, ElementId,
+    FocusHandle, FontWeight, KeyDownEvent, Rgba, SharedString, Stateful, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowOptions,
 };
 
 use crate::k8s::config::{self, Config, InnerConfig};
 use crate::k8s::{Forward, K8s};
 
-const BORDER: u32 = 0xd0d0d0;
-const HOVER: u32 = 0xeeeeee;
-const MUTED: u32 = 0x707070;
-const ERROR: u32 = 0xc01c28;
-const ACCENT: u32 = 0x3584e4;
+#[derive(Clone, Copy)]
+struct Theme {
+    /// The window, and the inside of inputs.
+    background: Rgba,
+    /// Panels and cards that sit on the background.
+    surface: Rgba,
+    border: Rgba,
+    hover: Rgba,
+    text: Rgba,
+    muted: Rgba,
+    accent: Rgba,
+    accent_hover: Rgba,
+    on_accent: Rgba,
+    danger: Rgba,
+    success: Rgba,
+}
+
+impl Theme {
+    /// Follows the system's light or dark appearance.
+    fn of(window: &Window) -> Self {
+        match window.appearance() {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self {
+                background: rgb(0xf5f6f8),
+                surface: rgb(0xffffff),
+                border: rgb(0xdfe3e8),
+                hover: rgb(0xedf0f4),
+                text: rgb(0x1c2024),
+                muted: rgb(0x6b7280),
+                accent: rgb(0x2563eb),
+                accent_hover: rgb(0x1d4ed8),
+                on_accent: rgb(0xffffff),
+                danger: rgb(0xd92d20),
+                success: rgb(0x16a34a),
+            },
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
+                background: rgb(0x15171c),
+                surface: rgb(0x1e2128),
+                border: rgb(0x333843),
+                hover: rgb(0x2a2e38),
+                text: rgb(0xe6e8eb),
+                muted: rgb(0x9aa1ad),
+                accent: rgb(0x3b82f6),
+                accent_hover: rgb(0x60a5fa),
+                on_accent: rgb(0xffffff),
+                danger: rgb(0xf87171),
+                success: rgb(0x4ade80),
+            },
+        }
+    }
+}
+
+enum State {
+    Starting,
+    Listening,
+    /// Why the forward could not be started.
+    Failed(SharedString),
+}
 
 struct Row {
     /// Stable across removals, unlike the position in `rows`.
     id: usize,
     config: Config,
-    /// Why the forward could not be started.
-    error: Option<SharedString>,
+    state: State,
     /// Dropping the row stops the forward.
     _forward: Forward,
 }
@@ -33,10 +84,20 @@ enum Field {
     Pod,
 }
 
+impl Field {
+    fn plural(self) -> &'static str {
+        match self {
+            Field::Context => "contexts",
+            Field::Namespace => "namespaces",
+            Field::Pod => "pods",
+        }
+    }
+}
+
 enum Status {
     None,
-    /// Holds what is being loaded, e.g. "namespaces".
-    Loading(&'static str),
+    /// Holds the dropdown whose options are being fetched.
+    Loading(Field),
     Error(SharedString),
 }
 
@@ -64,11 +125,12 @@ struct ForwardsView {
     rows: Vec<Row>,
     next_row_id: usize,
     form: Option<AddForm>,
+    /// A startup failure, or the last action that failed.
     error: Option<SharedString>,
 }
 
 impl ForwardsView {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             k8s: None,
             rows: vec![],
@@ -92,6 +154,10 @@ impl ForwardsView {
             }
         }
 
+        // Repaint when the system switches between light and dark.
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+
         // Runs on every platform, unlike code placed after `Application::run`, which macOS never reaches.
         cx.on_app_quit(|this, _| {
             // Stop the forwards, then the runtime they ran on.
@@ -113,22 +179,26 @@ impl ForwardsView {
         self.rows.push(Row {
             id,
             config,
-            error: None,
+            state: State::Starting,
             _forward: forward,
         });
 
         cx.spawn(async move |this, cx| {
-            if let Err(e) = started.await {
-                tracing::error!("Failed to start forward: {e:#}");
-                this.update(cx, |this, cx| {
-                    // The row may have been removed in the meantime.
-                    if let Some(row) = this.rows.iter_mut().find(|row| row.id == id) {
-                        row.error = Some(describe(&e));
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
+            let state = match started.await {
+                Ok(()) => State::Listening,
+                Err(e) => {
+                    tracing::error!("Failed to start forward: {e:#}");
+                    State::Failed(describe(&e))
+                }
+            };
+            this.update(cx, |this, cx| {
+                // The row may have been removed in the meantime.
+                if let Some(row) = this.rows.iter_mut().find(|row| row.id == id) {
+                    row.state = state;
+                    cx.notify();
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -138,13 +208,14 @@ impl ForwardsView {
         let Some(idx) = self.rows.iter().position(|row| row.id == id) else {
             return;
         };
+        self.error = None;
         match config::remove_forward(&self.rows[idx].config.0) {
             Ok(()) => {
                 self.rows.remove(idx);
             }
             Err(e) => {
                 tracing::error!("Failed to remove forward: {e:#}");
-                self.rows[idx].error = Some(describe(&e));
+                self.error = Some(describe(&e));
             }
         }
         cx.notify();
@@ -155,6 +226,7 @@ impl ForwardsView {
         let contexts = k8s.contexts();
         // Start from the context kubectl would use.
         let preselected = k8s.current_context().or_else(|| only(&contexts));
+        self.error = None;
         self.form = Some(AddForm {
             contexts,
             namespaces: vec![],
@@ -191,7 +263,7 @@ impl ForwardsView {
                 form.pods.clear();
                 form.context = Some(value.clone());
                 let task = k8s.namespaces(value);
-                self.load("namespaces", task, Self::set_namespaces, cx);
+                self.load(Field::Namespace, task, Self::set_namespaces, cx);
             }
             Field::Namespace => {
                 let Some(context) = form.context.clone() else {
@@ -200,7 +272,7 @@ impl ForwardsView {
                 form.pods.clear();
                 form.namespace = Some(value.clone());
                 let task = k8s.pods(context, value);
-                self.load("pods", task, Self::set_pods, cx);
+                self.load(Field::Pod, task, Self::set_pods, cx);
             }
             Field::Pod => {
                 if let Some(port) = form.pod_ports.get(&value) {
@@ -220,7 +292,7 @@ impl ForwardsView {
     /// Fetches a dropdown's options from the cluster and hands them to `store`.
     fn load<T: 'static>(
         &mut self,
-        what: &'static str,
+        what: Field,
         task: impl Future<Output = anyhow::Result<T>> + 'static,
         store: fn(&mut Self, T, &mut Context<Self>),
         cx: &mut Context<Self>,
@@ -246,6 +318,7 @@ impl ForwardsView {
                         store(this, loaded, cx);
                     }
                     Err(e) => {
+                        let what = what.plural();
                         tracing::error!("Failed to list {what}: {e:#}");
                         form.status =
                             Status::Error(describe(&e.context(format!("Failed to list {what}"))));
@@ -335,139 +408,244 @@ impl ForwardsView {
         Ok(config)
     }
 
-    fn render_form(&self, form: &AddForm, cx: &Context<Self>) -> Div {
+    fn render_form(
+        &self,
+        form: &AddForm,
+        theme: Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let status = match &form.status {
-            Status::None => None,
-            Status::Loading(what) => Some(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child(format!("Loading {what}…")),
-            ),
-            Status::Error(e) => Some(div().text_color(rgb(ERROR)).child(e.clone())),
+            Status::None => div(),
+            Status::Loading(what) => div()
+                .text_color(theme.muted)
+                .child(format!("Loading {}…", what.plural())),
+            Status::Error(e) => div().text_color(theme.danger).child(e.clone()),
         };
+        let ready = form.context.is_some()
+            && form.namespace.is_some()
+            && form.pod.is_some()
+            && !form.pod_port.is_empty()
+            && !form.local_port.is_empty();
 
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .child(div().font_weight(FontWeight::BOLD).child("Add forward"))
-            .child(dropdown(
-                Field::Context,
-                "Context",
-                &form.context,
-                &form.contexts,
-                form,
-                cx,
-            ))
-            .child(dropdown(
-                Field::Namespace,
-                "Namespace",
-                &form.namespace,
-                &form.namespaces,
-                form,
-                cx,
-            ))
-            .child(dropdown(Field::Pod, "Pod", &form.pod, &form.pods, form, cx))
-            .child(port_field(
-                "Pod port",
-                &form.pod_port,
-                &form.pod_port_focus,
-                |form| &mut form.pod_port,
-                cx,
-            ))
-            .child(port_field(
-                "Local port",
-                &form.local_port,
-                &form.local_port_focus,
-                |form| &mut form.local_port,
-                cx,
-            ))
-            .children(status)
+            .gap_3()
+            .p_4()
+            .bg(theme.surface)
+            .border_b_1()
+            .border_color(theme.border)
             .child(
                 div()
                     .flex()
+                    .gap_3()
+                    .child(dropdown(
+                        Field::Context,
+                        "Context",
+                        &form.context,
+                        &form.contexts,
+                        form,
+                        theme,
+                        cx,
+                    ))
+                    .child(dropdown(
+                        Field::Namespace,
+                        "Namespace",
+                        &form.namespace,
+                        &form.namespaces,
+                        form,
+                        theme,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(dropdown(
+                        Field::Pod,
+                        "Pod",
+                        &form.pod,
+                        &form.pods,
+                        form,
+                        theme,
+                        cx,
+                    ))
+                    .child(port_field(
+                        "Pod port",
+                        &form.pod_port,
+                        &form.pod_port_focus,
+                        |form| &mut form.pod_port,
+                        theme,
+                        window,
+                        cx,
+                    ))
+                    .child(port_field(
+                        "Local port",
+                        &form.local_port,
+                        &form.local_port_focus,
+                        |form| &mut form.local_port,
+                        theme,
+                        window,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .gap_2()
-                    .child(
-                        button("submit", "Add")
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-                    )
-                    .child(
-                        button("cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    .child(status.flex_1().min_w_0().text_xs())
+                    .child(button("cancel", "Cancel", Kind::Secondary, theme).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.form = None;
                             cx.notify();
-                        })),
+                        }),
+                    ))
+                    .child(
+                        button("submit", "Add forward", Kind::Primary, theme)
+                            .when(!ready, |el| el.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     ),
+            )
+    }
+
+    fn render_row(&self, row: &Row, theme: Theme, cx: &Context<Self>) -> Div {
+        let id = row.id;
+        let config = &row.config.0;
+        let (dot, error) = match &row.state {
+            State::Starting => (theme.muted, None),
+            State::Listening => (theme.success, None),
+            State::Failed(e) => (theme.danger, Some(e.clone())),
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border)
+            .rounded_lg()
+            .child(div().flex_none().size_2().rounded_full().bg(dot))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(row.config.podspec()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .truncate()
+                            .child(config.context.clone()),
+                    )
+                    .children(error.map(|e| div().text_xs().text_color(theme.danger).child(e))),
+            )
+            .child(div().flex_none().child(format!(
+                "localhost:{} → {}",
+                config.local_port, config.pod_port
+            )))
+            .child(
+                button(("remove", id), "Remove", Kind::Danger, theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
             )
     }
 }
 
 impl Render for ForwardsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window);
+        let summary = match self.rows.len() {
+            0 => "Nothing is being forwarded".to_owned(),
+            1 => "1 forward".to_owned(),
+            n => format!("{n} forwards"),
+        };
+
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xffffff))
-            .text_color(rgb(0x202020))
+            .bg(theme.background)
+            .text_color(theme.text)
             .text_sm()
             .child(
-                cells("Context", "Pod", "Local port", "Pod port", div())
-                    .font_weight(FontWeight::BOLD)
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .bg(theme.surface)
                     .border_b_1()
-                    .border_color(rgb(BORDER)),
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Port forwards"),
+                            )
+                            .child(div().text_xs().text_color(theme.muted).child(summary)),
+                    )
+                    .when(self.form.is_none() && self.k8s.is_some(), |el| {
+                        el.child(
+                            button("add", "Add forward", Kind::Primary, theme)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_form(cx))),
+                        )
+                    }),
             )
+            .children(
+                self.form
+                    .as_ref()
+                    .map(|form| self.render_form(form, theme, window, cx)),
+            )
+            .children(self.error.clone().map(|e| {
+                div()
+                    .mx_4()
+                    .mt_4()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.danger)
+                    .text_color(theme.danger)
+                    .child(e)
+            }))
             .child(
                 div()
                     .id("forwards")
                     .flex_1()
                     .overflow_y_scroll()
-                    .when(self.rows.is_empty() && self.error.is_none(), |el| {
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .when(self.rows.is_empty() && self.k8s.is_some(), |el| {
                         el.child(
                             div()
-                                .p_2()
-                                .text_color(rgb(MUTED))
-                                .child("No forwards set up"),
+                                .py_8()
+                                .flex()
+                                .justify_center()
+                                .text_color(theme.muted)
+                                .child("Add a forward to reach a pod's port on localhost."),
                         )
                     })
-                    .children(self.rows.iter().map(|row| {
-                        let config = &row.config.0;
-                        let id = row.id;
-                        div()
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .child(cells(
-                                config.context.clone(),
-                                row.config.podspec(),
-                                config.local_port.to_string(),
-                                config.pod_port.to_string(),
-                                button(("remove", id), "Remove").on_click(
-                                    cx.listener(move |this, _, _, cx| this.remove(id, cx)),
-                                ),
-                            ))
-                            .children(
-                                row.error
-                                    .clone()
-                                    .map(|e| div().px_2().pb_1().text_color(rgb(ERROR)).child(e)),
-                            )
-                    })),
+                    .children(self.rows.iter().map(|row| self.render_row(row, theme, cx))),
             )
-            .children(
-                self.error
-                    .clone()
-                    .map(|e| div().p_2().text_color(rgb(ERROR)).child(e)),
-            )
-            .children(self.form.as_ref().map(|form| self.render_form(form, cx)))
-            .when(self.form.is_none() && self.k8s.is_some(), |el| {
-                el.child(
-                    div().flex().p_2().child(
-                        button("add", "Add forward")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_form(cx))),
-                    ),
-                )
-            })
     }
 }
 
@@ -494,37 +672,54 @@ fn describe(e: &anyhow::Error) -> SharedString {
     text.into()
 }
 
-fn cells(
-    context: impl IntoElement,
-    pod: impl IntoElement,
-    local_port: impl IntoElement,
-    pod_port: impl IntoElement,
-    action: impl IntoElement,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py_1()
-        .child(div().flex_1().child(context))
-        .child(div().flex_1().child(pod))
-        .child(div().w_24().child(local_port))
-        .child(div().w_24().child(pod_port))
-        .child(div().w_24().flex().justify_end().child(action))
+enum Kind {
+    Primary,
+    Secondary,
+    Danger,
 }
 
-fn button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+fn button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    kind: Kind,
+    theme: Theme,
+) -> Stateful<Div> {
+    let (background, hover, border, text) = match kind {
+        Kind::Primary => (
+            theme.accent,
+            theme.accent_hover,
+            theme.accent,
+            theme.on_accent,
+        ),
+        Kind::Secondary => (theme.surface, theme.hover, theme.border, theme.text),
+        Kind::Danger => (theme.surface, theme.hover, theme.border, theme.danger),
+    };
     div()
         .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .h_8()
         .px_3()
-        .py_1()
-        .border_1()
-        .border_color(rgb(BORDER))
         .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .text_color(text)
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(HOVER)))
+        .hover(move |style| style.bg(hover))
         .child(label)
+}
+
+/// A control with its label above it.
+fn labeled(label: &'static str, theme: Theme, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_xs().text_color(theme.muted).child(label))
+        .child(control)
 }
 
 fn dropdown(
@@ -533,73 +728,100 @@ fn dropdown(
     selected: &Option<String>,
     options: &[String],
     form: &AddForm,
+    theme: Theme,
     cx: &Context<ForwardsView>,
 ) -> Div {
-    div()
+    let open = form.open == Some(field);
+    let placeholder = match form.status {
+        Status::Loading(loading) if loading == field => "Loading…",
+        _ if options.is_empty() => "—",
+        _ => "Select…",
+    };
+    let value = match selected {
+        Some(selected) => div().child(selected.clone()),
+        None => div().text_color(theme.muted).child(placeholder),
+    };
+
+    let button = div()
+        .id(("dropdown", field as usize))
         .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().w_24().child(label))
-                .child(
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .h_8()
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(if open { theme.accent } else { theme.border })
+        .bg(theme.background)
+        .cursor_pointer()
+        .hover(move |style| style.border_color(theme.accent))
+        .child(value.flex_1().min_w_0().truncate())
+        .child(div().flex_none().text_color(theme.muted).child("▾"))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(form) = &mut this.form {
+                form.open = (form.open != Some(field)).then_some(field);
+                cx.notify();
+            }
+        }));
+
+    // Drawn after everything else, so the list floats over whatever is below the dropdown.
+    let list = deferred(
+        div()
+            .id(("options", field as usize))
+            .absolute()
+            .top_full()
+            .left_0()
+            .right_0()
+            .mt_1()
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            // Keeps clicks and hover away from what the list covers.
+            .occlude()
+            .py_1()
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border)
+            .rounded_md()
+            .shadow_lg()
+            .when(options.is_empty(), |el| {
+                el.child(
                     div()
-                        .id(("dropdown", field as usize))
-                        .flex_1()
                         .px_2()
                         .py_1()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(HOVER)))
-                        .child(selected.clone().unwrap_or_else(|| "Select…".into()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(form) = &mut this.form {
-                                form.open = (form.open != Some(field)).then_some(field);
-                                cx.notify();
-                            }
-                        })),
-                ),
-        )
-        .when(form.open == Some(field), |el| {
-            el.child(
+                        .text_color(theme.muted)
+                        .child("Nothing to select"),
+                )
+            })
+            .children(options.iter().enumerate().map(|(idx, option)| {
+                let value = option.clone();
                 div()
-                    .id(("options", field as usize))
-                    // Lines the list up with the button: label width plus the gap.
-                    .ml(px(104.))
-                    .max_h(px(160.))
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .rounded_md()
-                    .when(options.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_color(rgb(MUTED))
-                                .child("Nothing to select"),
-                        )
+                    .id(idx)
+                    .px_2()
+                    .py_1()
+                    .truncate()
+                    .cursor_pointer()
+                    .when(selected.as_ref() == Some(option), |el| {
+                        el.text_color(theme.accent)
                     })
-                    .children(options.iter().enumerate().map(|(idx, option)| {
-                        let value = option.clone();
-                        div()
-                            .id(idx)
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(HOVER)))
-                            .child(option.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select(field, value.clone(), cx)
-                            }))
-                    })),
-            )
-        })
+                    .hover(move |style| style.bg(theme.hover))
+                    .child(option.clone())
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select(field, value.clone(), cx)),
+                    )
+            })),
+    );
+
+    labeled(
+        label,
+        theme,
+        div()
+            .relative()
+            .child(button)
+            .when(open, |el| el.child(list)),
+    )
+    .flex_1()
+    .min_w_0()
 }
 
 fn port_field(
@@ -607,43 +829,48 @@ fn port_field(
     value: &str,
     focus: &FocusHandle,
     text: fn(&mut AddForm) -> &mut String,
+    theme: Theme,
+    window: &Window,
     cx: &Context<ForwardsView>,
 ) -> Div {
-    div()
+    let input = div()
+        .id(label)
+        .track_focus(focus)
         .flex()
         .items_center()
-        .gap_2()
-        .child(div().w_24().child(label))
-        .child(
-            div()
-                .id(label)
-                .track_focus(focus)
-                .w_24()
-                .h_7()
-                .px_2()
-                .py_1()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .rounded_md()
-                .focus(|style| style.border_color(rgb(ACCENT)))
-                .child(value.to_owned())
-                // shortcut: digits and backspace only, no cursor, selection or paste;
-                // swap in a real text input if a free-text field is ever needed.
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                    let Some(form) = &mut this.form else { return };
-                    let text = text(form);
-                    match event.keystroke.key.as_str() {
-                        "backspace" => {
-                            text.pop();
-                        }
-                        key if text.len() < 5 && matches!(key.as_bytes(), [b'0'..=b'9']) => {
-                            text.push_str(key)
-                        }
-                        _ => return,
-                    }
-                    cx.notify();
-                })),
-        )
+        .h_8()
+        .w_24()
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .cursor_text()
+        .focus(move |style| style.border_color(theme.accent))
+        .child(value.to_owned())
+        // A caret, so it is visible which field the keys go to.
+        .when(focus.is_focused(window), |el| {
+            el.child(div().w(px(1.)).h_4().bg(theme.accent))
+        })
+        // shortcut: digits, backspace and enter only, no selection or paste;
+        // swap in a real text input if a free-text field is ever needed.
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            let Some(form) = &mut this.form else { return };
+            let text = text(form);
+            match event.keystroke.key.as_str() {
+                "backspace" => {
+                    text.pop();
+                }
+                "enter" => return this.submit(cx),
+                key if text.len() < 5 && matches!(key.as_bytes(), [b'0'..=b'9']) => {
+                    text.push_str(key)
+                }
+                _ => return,
+            }
+            cx.notify();
+        }));
+
+    labeled(label, theme, input).flex_none()
 }
 
 pub fn run() {
@@ -659,13 +886,14 @@ pub fn run() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(560.), px(360.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("K8S PF".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(ForwardsView::new),
+            |window, cx| cx.new(|cx| ForwardsView::new(window, cx)),
         )
         .expect("Failed to open window");
         cx.activate(true);
